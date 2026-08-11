@@ -8,6 +8,7 @@ from pydantic import (
     FilePath,
     DirectoryPath,
     PrivateAttr,
+    model_validator,
 )
 from pydantic_settings import CliApp
 import polars as pl
@@ -49,7 +50,9 @@ class ToolResult(BaseModel):
     warnings: list[str] = Field(default_factory=list, description="Warning messages")
     errors: list[str] = Field(default_factory=list, description="Error messages")
 
-    setup_file: FilePath = Field(description="Path to the tool setup XML file")
+    setup_file: FilePath | None = Field(
+        None, description="Path to the tool setup XML file (None if the run failed before writing it)"
+    )
 
     @property
     def duration(self) -> timedelta:
@@ -100,6 +103,18 @@ class ToolSettings(BaseModel, Generic[ResultT]):
 
     _cli_result: ToolResult | None = PrivateAttr(default=None)
 
+    @model_validator(mode="after")
+    def _absolutize_paths(self):
+        """Resolve Path fields to absolute paths.
+
+        run() chdirs into results_directory before create_tool(), so any
+        relative path field would otherwise resolve against the wrong cwd.
+        """
+        for name, value in self.__dict__.items():
+            if isinstance(value, Path):
+                object.__setattr__(self, name, value.resolve())
+        return self
+
     @property
     def tool_name(self) -> str:
         return self.__class__.__name__.replace("Settings", "")
@@ -149,6 +164,7 @@ class ToolSettings(BaseModel, Generic[ResultT]):
         errors: list[str],
     ) -> ResultT:
         """Build the configured result model for this tool."""
+        setup_path = Path(setup_file)
         return cast(
             ResultT,
             self._infer_result_type()(
@@ -158,7 +174,7 @@ class ToolSettings(BaseModel, Generic[ResultT]):
                 end_time=end_time,
                 warnings=warnings,
                 errors=errors,
-                setup_file=Path(setup_file),
+                setup_file=setup_path if setup_path.exists() else None,
                 **self.resolve_output_files(),
             ),
         )

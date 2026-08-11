@@ -106,8 +106,7 @@ class IKSettings(ToolSettings[IKResult]):
 
         # Override task set only if explicitly provided
         if self.task_set_path is not None:
-            rel_task_set_path = self.get_relative_path(self.task_set_path)
-            tool.set_IKTaskSet(rel_task_set_path)
+            tool.set_IKTaskSet(osim.IKTaskSet(str(self.task_set_path)))
 
         # Override constraint weight only if explicitly provided
         if self.constraint_weight is not None:

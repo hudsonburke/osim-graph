@@ -48,7 +48,28 @@ class TRCMetadata(BaseModel):
 
     @property
     def header(self) -> str:
-        return "\n".join([])
+        """Classic 5-line TRC header expected by OpenSim's MarkerData."""
+        keys = [
+            "DataRate", "CameraRate", "NumFrames", "NumMarkers", "Units",
+            "OrigDataRate", "OrigDataStartFrame", "OrigNumFrames",
+        ]
+        values = [
+            self.DataRate, self.CameraRate, self.NumFrames, self.NumMarkers,
+            self.Units, self.OrigDataRate, self.OrigDataStartFrame, self.OrigNumFrames,
+        ]
+        marker_row = "Frame#\tTime\t" + "\t".join(
+            part for name in self.MarkerNames for part in (name, "", "")
+        )
+        coord_row = "\t\t" + "\t".join(
+            f"{axis}{i}" for i in range(1, self.NumMarkers + 1) for axis in ("X", "Y", "Z")
+        )
+        return "\n".join([
+            f"PathFileType\t{self.PathFileType}\t(X/Y/Z)\t{self.name}",
+            "\t".join(keys),
+            "\t".join(str(v) for v in values),
+            marker_row,
+            coord_row,
+        ])
 
 
 def trc_to_df(filepath: Path) -> tuple[pl.DataFrame, TRCMetadata]:
@@ -74,7 +95,8 @@ def df_to_trc(
         f.write(metadata.header)
 
         f.write("\n")  # Empty line between header and data
-        df.write_csv(f, separator="\t", float_precision=precision)
+        # No CSV header row: column labels live in the TRC header (MarkerData is strict)
+        df.write_csv(f, separator="\t", float_precision=precision, include_header=False)
 
 
 def export_tensor_as_trc(
