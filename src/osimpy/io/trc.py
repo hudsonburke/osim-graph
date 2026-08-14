@@ -73,10 +73,52 @@ class TRCMetadata(BaseModel):
 
 
 def trc_to_df(filepath: Path) -> tuple[pl.DataFrame, TRCMetadata]:
+    """Read a TRC file into a DataFrame with properly named columns.
+    
+    Returns
+    -------
+    df : pl.DataFrame
+        Marker data with columns: frame, time, {marker}_x, {marker}_y, {marker}_z
+    metadata : TRCMetadata
+        Header metadata from the TRC file.
+    """
     with open(filepath, "r") as f:
-        metadata = TRCMetadata(name=filepath.name, NumFrames=df.shape[0])
-        df = pl.read_csv(f, separator="\t", skip_rows=10)
-    return (df, metadata)
+        lines = [f.readline() for _ in range(5)]
+    
+    # Parse header line 4 (marker names)
+    marker_line = lines[3].strip().split("\t")
+    # Skip empty strings from tab formatting
+    marker_names = [m for m in marker_line[2:] if m]  # Skip 'Frame#', 'Time'
+    
+    # Parse header line 2 (metadata values)
+    meta_vals = lines[2].strip().split("\t")
+    data_rate = float(meta_vals[0])
+    n_frames = int(meta_vals[2])
+    units = meta_vals[4]
+    
+    metadata = TRCMetadata(
+        name=filepath.name,
+        DataRate=data_rate,
+        CameraRate=data_rate,
+        NumFrames=n_frames,
+        NumMarkers=len(marker_names),
+        Units=units,
+        MarkerNames=marker_names,
+    )
+    
+    # Read data (skip 5 header lines - 4 header + 1 coordinate labels)
+    df = pl.read_csv(filepath, separator="\t", skip_rows=5, has_header=False)
+    
+    # Rename columns: frame, time, then x/y/z for each marker
+    new_columns = ["frame", "time"]
+    for name in marker_names:
+        new_columns.extend([f"{name}_x", f"{name}_y", f"{name}_z"])
+    
+    # Ensure we have the right number of columns
+    if len(new_columns) == len(df.columns):
+        df = df.rename(dict(zip(df.columns, new_columns)))
+    
+    return df, metadata
 
 
 def df_to_trc(
@@ -84,18 +126,66 @@ def df_to_trc(
     df: pl.DataFrame,
     metadata: TRCMetadata | None = None,
     precision: int = 5,
+    rotation: np.ndarray | None = None,
 ) -> None:
+    """Write a DataFrame to TRC format.
+    
+    Parameters
+    ----------
+    filepath : Path
+        Output file path.
+    df : pl.DataFrame
+        Marker data with columns: frame, time, {marker}_x, {marker}_y, {marker}_z
+    metadata : TRCMetadata or None
+        Header metadata. If None, inferred from df.
+    precision : int
+        Decimal precision for float values.
+    rotation : np.ndarray or None
+        3x3 rotation matrix to apply to coordinates. Useful for converting
+        between coordinate systems (e.g., Vicon to OpenSim).
+    """
     if metadata is None:
+        # Infer marker names from columns
+        marker_cols = [c for c in df.columns if c not in ("frame", "time")]
+        marker_names = sorted(set(c.rsplit("_", 1)[0] for c in marker_cols))
         metadata = TRCMetadata(
             name=filepath.stem,
+            DataRate=200.0,
+            CameraRate=200.0,
             NumFrames=df.shape[0],
-            NumMarkers=df.shape[1],
+            NumMarkers=len(marker_names),
+            Units="mm",
+            MarkerNames=marker_names,
         )
+    
+    # Apply rotation if provided
+    if rotation is not None:
+        marker_names = metadata.MarkerNames
+        xyz_cols = []
+        for name in marker_names:
+            xyz_cols.extend([f"{name}_x", f"{name}_y", f"{name}_z"])
+        xyz_cols = [c for c in xyz_cols if c in df.columns]
+        
+        if xyz_cols:
+            all_coords = df.select(xyz_cols).to_numpy()
+            n_frames = len(all_coords)
+            n_markers = len(xyz_cols) // 3
+            rotated = all_coords.reshape(n_frames * n_markers, 3) @ rotation.T
+            rotated = rotated.reshape(n_frames, n_markers * 3)
+            df = df.drop(xyz_cols).hstack(pl.DataFrame(rotated, schema=xyz_cols))
+    
+    # Ensure columns are in correct order for TRC format
+    ordered_cols = ["frame", "time"]
+    for name in metadata.MarkerNames:
+        for suffix in ["_x", "_y", "_z"]:
+            col = f"{name}{suffix}"
+            if col in df.columns:
+                ordered_cols.append(col)
+    df = df.select(ordered_cols)
+    
     with open(filepath, "w") as f:
         f.write(metadata.header)
-
         f.write("\n")  # Empty line between header and data
-        # No CSV header row: column labels live in the TRC header (MarkerData is strict)
         df.write_csv(f, separator="\t", float_precision=precision, include_header=False)
 
 
