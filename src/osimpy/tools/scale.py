@@ -1,10 +1,14 @@
-import opensim as osim
+from __future__ import annotations
+
 from pydantic import Field, FilePath
 from .tool import ToolSettings, ToolResult
 import logging
 from pathlib import Path
+from ..utils import rebase_model_geometry
 
 logger = logging.getLogger(__name__)
+
+
 
 
 class ScaleResult(ToolResult):
@@ -60,6 +64,12 @@ class ScaleSettings(ToolSettings[ScaleResult]):
     def resolve_output_files(self) -> dict[str, Path | None]:
         return {"scaled_model_file": self._resolve_output(self.output_model_file)}
 
+    def run(self) -> ScaleResult:
+        result = super().run()
+        if result.success and result.scaled_model_file is not None:
+            rebase_model_geometry(self.model_path.resolve(), result.scaled_model_file)
+        return result
+
     def create_tool(self) -> osim.ScaleTool:
         """Create and configure a ScaleTool instance.
 
@@ -72,6 +82,8 @@ class ScaleSettings(ToolSettings[ScaleResult]):
         osim.ScaleTool
             Configured ScaleTool instance
         """
+        import opensim as osim
+
         # Load from template or create blank
         # TODO: Make sure you can load from template without overriding
         if self.setup_path is not None:

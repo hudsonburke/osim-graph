@@ -1,12 +1,17 @@
-from itertools import product
-from collections import deque, defaultdict
-from pydantic import BaseModel, model_validator, Field, field_validator, ConfigDict
-from typing import TypeVar, Any
-import opensim as osim
-import numpy as np
-import math
+from __future__ import annotations
+
 import logging
+import math
+from collections import defaultdict, deque
+from itertools import product
+from typing import Any, TYPE_CHECKING, TypeVar
+
+import numpy as np
 import polars as pl
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+if TYPE_CHECKING:
+    import opensim as osim
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +40,8 @@ def _process_coord_set_parallel(
     Returns:
         Dictionary mapping muscle names to DataFrames
     """
+    import opensim as osim
+
     # Recreate model and graph in this process
     model = osim.Model(model_path)
     # Can't import from self, so recreate inline
@@ -108,7 +115,7 @@ class OsimGraph(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    osim_model: osim.Model
+    osim_model: Any
     model_path: str | None = Field(
         default=None,
         description="Path to the model file (needed for parallel processing)",
@@ -165,7 +172,7 @@ class OsimGraph(BaseModel):
         default_factory=lambda: defaultdict(set),
         description="Body name -> marker names",
     )
-    markers: dict[str, osim.Marker] = Field(
+    markers: dict[str, Any] = Field(
         default_factory=dict, description="Marker name -> marker object"
     )
     marker_bodies: dict[str, str] = Field(
@@ -181,6 +188,15 @@ class OsimGraph(BaseModel):
     locked_coords: set[str] = Field(
         default_factory=set, description="Set of locked coordinate names"
     )
+
+    @field_validator("osim_model")
+    @classmethod
+    def validate_native_model(cls, value: Any) -> Any:
+        import opensim as osim
+
+        if not isinstance(value, osim.Model):
+            raise ValueError("osim_model must be an OpenSim Model")
+        return value
     joint_muscles: dict[str, set[str]] = Field(
         default_factory=lambda: defaultdict(set),
         description="Joint name -> muscle names crossing it (reverse index)",
@@ -228,6 +244,8 @@ class OsimGraph(BaseModel):
             >>> graph = OsimGraph.from_file("gait2392.osim")
             >>> print(graph.get_summary())
         """
+        import opensim as osim
+
         osim_model = osim.Model(model_path)
         return cls(osim_model=osim_model, model_path=model_path)
 
@@ -373,6 +391,8 @@ class OsimGraph(BaseModel):
             wrap objects. If the frame is not a Body or has no wrap objects,
             it silently continues without error.
         """
+        import opensim as osim
+
         try:
             body_obj: osim.Body = osim.Body.safeDownCast(body)
             if body_obj:

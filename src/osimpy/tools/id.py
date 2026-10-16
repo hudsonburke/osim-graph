@@ -1,10 +1,11 @@
-import opensim as osim
+from __future__ import annotations
+
 import polars as pl
 from pathlib import Path
 from pydantic import Field, FilePath
 from .tool import ToolSettings, ToolResult
 import logging
-from ..io import STOMetadata
+from ..io.sto import STOMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,8 @@ class IDSettings(ToolSettings[IDResult]):
         InverseDynamicsTool
             Configured ID tool ready for execution
         """
+        import opensim as osim
+
         # --- Load from template or create blank ---
         if self.setup_path is not None:
             tool = osim.InverseDynamicsTool(str(self.setup_path.resolve()))

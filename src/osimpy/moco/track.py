@@ -18,15 +18,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-import opensim as osim
 import polars as pl
 from pydantic import BaseModel, Field, FilePath, PrivateAttr
 
-from ..io import STOMetadata
-from ..io.sto import sto_to_df
+from ..io.sto import STOMetadata, sto_to_df
 from .model_processing import (
-    CoordinateReserveOptimalForceOverride,
+    MocoModelProcessingSettings,
     build_moco_model_processor,
+    write_moco_settings_snapshot,
 )
 
 logger = logging.getLogger(__name__)
@@ -108,17 +107,9 @@ class MocoTrackSettings(BaseModel):
     initial_time: float | None = None
     final_time: float | None = None
 
-    replace_muscles_with_dgf: bool = True
-    ignore_tendon_compliance: bool = True
-    ignore_passive_fiber_forces: bool = True
-    active_fiber_force_scale_width: float = 1.5
-    dgf_fiber_damping: float | None = None
-    reserve_optimal_force: float = 0.1
-    rigid_tendon_muscle_names: list[str] = Field(default_factory=list)
-    coordinate_reserve_optimal_force_overrides: list[
-        CoordinateReserveOptimalForceOverride
-    ] = Field(default_factory=list)
-    muscle_path_set_file: FilePath | None = None
+    model_processing: MocoModelProcessingSettings = Field(
+        default_factory=lambda: MocoModelProcessingSettings(reserve_optimal_force=0.1)
+    )
 
     states_global_tracking_weight: float = 10.0
     allow_unused_references: bool = True
@@ -147,24 +138,14 @@ class MocoTrackSettings(BaseModel):
                 if self.external_loads_path is not None
                 else None
             ),
-            replace_muscles_with_dgf=self.replace_muscles_with_dgf,
-            ignore_tendon_compliance=self.ignore_tendon_compliance,
-            ignore_passive_fiber_forces=self.ignore_passive_fiber_forces,
-            active_fiber_force_scale_width=self.active_fiber_force_scale_width,
-            reserve_optimal_force=self.reserve_optimal_force,
-            muscle_path_set_file=(
-                Path(self.muscle_path_set_file)
-                if self.muscle_path_set_file is not None
-                else None
-            ),
-            rigid_tendon_muscle_names=self.rigid_tendon_muscle_names,
-            dgf_fiber_damping=self.dgf_fiber_damping,
-            coordinate_reserve_optimal_force_overrides=self.coordinate_reserve_optimal_force_overrides,
+            model_processing=self.model_processing,
             results_directory=Path(self.results_directory),
             temp_model_stem=self.name,
         )
 
     def _build_states_reference(self) -> osim.TableProcessor:
+        import opensim as osim
+
         tp = osim.TableProcessor(str(self.coordinates_path))
         if self.coordinates_in_degrees:
             tp.append(osim.TabOpConvertDegreesToRadians())
@@ -181,6 +162,8 @@ class MocoTrackSettings(BaseModel):
     def _apply_coordinate_constraints(self, problem: osim.MocoProblem) -> None:
         if not self.coordinate_constraints:
             return
+        import opensim as osim
+
         state_names = self._get_state_names(problem)
         for cc in self.coordinate_constraints:
             path = next(
@@ -197,6 +180,8 @@ class MocoTrackSettings(BaseModel):
     def _apply_state_weights(self, problem: osim.MocoProblem) -> None:
         if not self.state_weights:
             return
+        import opensim as osim
+
         goal = osim.MocoStateTrackingGoal.safeDownCast(
             problem.updGoal("state_tracking")
         )
@@ -209,6 +194,8 @@ class MocoTrackSettings(BaseModel):
     def _apply_control_weight_patterns(self, problem: osim.MocoProblem) -> None:
         if not self.control_weight_patterns:
             return
+        import opensim as osim
+
         goal = osim.MocoControlGoal.safeDownCast(
             problem.updGoal("control_effort")
         )
@@ -228,6 +215,8 @@ class MocoTrackSettings(BaseModel):
         prev_dir = os.getcwd()
 
         try:
+            import opensim as osim
+
             track = osim.MocoTrack()
             track.setName(self.name)
             track.setModel(self._build_model_processor())
@@ -275,7 +264,7 @@ class MocoTrackSettings(BaseModel):
 
             sol_path = results_dir / self.solution_filename
             solution.write(str(sol_path))
-            self._solution = solution
+            write_moco_settings_snapshot(self, sol_path)
 
             return MocoTrackResult(
                 success=True,
@@ -292,6 +281,14 @@ class MocoTrackSettings(BaseModel):
         except Exception as e:
             errors.append(str(e))
             logger.error("MocoTrack failed: %s", e)
+            failed_path = Path(self.solution_filename)
+            failed_path = (results_dir / failed_path).with_name(
+                f"{failed_path.stem}_failed.sto"
+            )
+            try:
+                write_moco_settings_snapshot(self, failed_path)
+            except Exception as snapshot_error:
+                errors.append(f"Settings snapshot failed: {snapshot_error}")
             return MocoTrackResult(
                 success=False,
                 results_directory=results_dir,

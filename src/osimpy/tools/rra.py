@@ -14,9 +14,8 @@ from typing import Literal
 
 import polars as pl
 
-import opensim as osim
 from pydantic import Field, FilePath
-from ..io import STOMetadata
+from ..io.sto import STOMetadata
 from .tool import ToolResult, ToolSettings
 
 logger = logging.getLogger(__name__)
@@ -192,6 +191,7 @@ class RRASettings(ToolSettings[RRAResult]):
     # ── Tool creation ────────────────────────────────────────────────────
     def create_tool(self) -> osim.RRATool:
         """Build a fully configured ``osim.RRATool``."""
+        import opensim as osim
 
         if self.setup_path is not None:
             tool = osim.RRATool(str(self.setup_path.resolve()))

@@ -12,15 +12,18 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import opensim as osim
 import polars as pl
 from pydantic import BaseModel, Field, FilePath, PrivateAttr
 
-from ..io import STOMetadata
-from ..io.sto import sto_to_df
+from ..io.sto import STOMetadata, sto_to_df
+from ..utils import rebase_model_geometry
 from .model_processing import (
-    CoordinateReserveOptimalForceOverride,
+    MocoModelProcessingSettings,
     build_moco_model_processor,
+    build_runtime_model_path,
+    freeze_locked_coordinates,
+    rewrite_external_load_paths,
+    write_moco_settings_snapshot,
 )
 
 logger = logging.getLogger(__name__)
@@ -33,6 +36,7 @@ class MocoInverseResult(BaseModel):
     objective: float | None = None
     num_iterations: int | None = None
     solver_duration_s: float | None = None
+    solver_status: str | None = None
 
     solution_file: FilePath | None = None
     results_directory: Path | None = None
@@ -50,7 +54,12 @@ class MocoInverseResult(BaseModel):
 
 
 class MocoInverseSettings(BaseModel):
-    """MocoInverse configuration following the same contract as MocoTrackSettings."""
+    """Configure MocoInverse with native OpenSim angular-unit handling.
+
+    OpenSim 4.6 processes kinematics with ``processAndConvertToRadians()``,
+    converting applicable coordinates when the table declares ``inDegrees=yes``.
+    Preserve accurate input metadata; this wrapper does not convert twice.
+    """
 
     name: str = "moco_inverse"
 
@@ -63,64 +72,76 @@ class MocoInverseSettings(BaseModel):
     initial_time: float | None = None
     final_time: float | None = None
 
-    replace_muscles_with_dgf: bool = True
-    ignore_tendon_compliance: bool = True
-    ignore_passive_fiber_forces: bool = True
-    active_fiber_force_scale_width: float = 1.5
-    dgf_fiber_damping: float | None = None
-    reserve_optimal_force: float = 1.0
-    rigid_tendon_muscle_names: list[str] = Field(default_factory=list)
-    coordinate_reserve_optimal_force_overrides: list[
-        CoordinateReserveOptimalForceOverride
-    ] = Field(default_factory=list)
-    muscle_path_set_file: FilePath | None = None
+    model_processing: MocoModelProcessingSettings = Field(
+        default_factory=MocoModelProcessingSettings
+    )
     allow_extra_columns: bool = True
+    kinematics_lowpass_cutoff_frequency: float | None = None
 
     mesh_interval: float = 0.02
+    max_iterations: int | None = None
+    convergence_tolerance: float = 1e-3
+    constraint_tolerance: float = 1e-3
     generate_report: bool = True
     bilateral: bool = True
 
     _solution: osim.MocoSolution | None = PrivateAttr(default=None)
 
     def _build_model_processor(self) -> osim.ModelProcessor:
-        return build_moco_model_processor(
+        import opensim as osim
+
+        processor = build_moco_model_processor(
             model_path=Path(self.model_path),
             external_loads_path=(
                 Path(self.external_loads_path)
                 if self.external_loads_path is not None
                 else None
             ),
-            replace_muscles_with_dgf=self.replace_muscles_with_dgf,
-            ignore_tendon_compliance=self.ignore_tendon_compliance,
-            ignore_passive_fiber_forces=self.ignore_passive_fiber_forces,
-            active_fiber_force_scale_width=self.active_fiber_force_scale_width,
-            reserve_optimal_force=self.reserve_optimal_force,
-            muscle_path_set_file=(
-                Path(self.muscle_path_set_file)
-                if self.muscle_path_set_file is not None
-                else None
-            ),
-            rigid_tendon_muscle_names=self.rigid_tendon_muscle_names,
-            dgf_fiber_damping=self.dgf_fiber_damping,
-            coordinate_reserve_optimal_force_overrides=self.coordinate_reserve_optimal_force_overrides,
+            model_processing=self.model_processing,
             results_directory=Path(self.results_directory),
             temp_model_stem=self.name,
         )
+        model = processor.process()
+        if not freeze_locked_coordinates(model):
+            return processor
+        results_directory = Path(self.results_directory).resolve()
+        results_directory.mkdir(parents=True, exist_ok=True)
+        runtime_path = build_runtime_model_path(
+            results_directory, f"{self.name}_reduced"
+        )
+        model.printToXML(str(runtime_path))
+        rebase_model_geometry(Path(self.model_path).resolve(), runtime_path)
+        rewrite_external_load_paths(
+            runtime_path,
+            Path(self.external_loads_path).resolve()
+            if self.external_loads_path is not None else None,
+        )
+        return osim.ModelProcessor(str(runtime_path))
 
     def run(self) -> MocoInverseResult:
-        results_dir = Path(self.results_directory)
+        results_dir = Path(self.results_directory).resolve()
         results_dir.mkdir(parents=True, exist_ok=True)
 
         warnings: list[str] = []
         errors: list[str] = []
         start = datetime.now()
         prev_dir = os.getcwd()
+        solver_status: str | None = None
+        elapsed: float | None = None
+        self._solution = None
 
         try:
+            import opensim as osim
+
             inverse = osim.MocoInverse()
             model_proc = self._build_model_processor()
             inverse.setModel(model_proc)
-            inverse.setKinematics(osim.TableProcessor(str(self.coordinates_path)))
+            kinematics = osim.TableProcessor(str(Path(self.coordinates_path).resolve()))
+            if self.kinematics_lowpass_cutoff_frequency is not None:
+                kinematics.append(
+                    osim.TabOpLowPassFilter(self.kinematics_lowpass_cutoff_frequency)
+                )
+            inverse.setKinematics(kinematics)
 
             if self.initial_time is not None:
                 inverse.set_initial_time(self.initial_time)
@@ -128,6 +149,10 @@ class MocoInverseSettings(BaseModel):
                 inverse.set_final_time(self.final_time)
             inverse.set_mesh_interval(self.mesh_interval)
             inverse.set_kinematics_allow_extra_columns(self.allow_extra_columns)
+            if self.max_iterations is not None:
+                inverse.set_max_iterations(self.max_iterations)
+            inverse.set_convergence_tolerance(self.convergence_tolerance)
+            inverse.set_constraint_tolerance(self.constraint_tolerance)
 
             os.chdir(str(results_dir))
             t0 = time.time()
@@ -135,11 +160,21 @@ class MocoInverseSettings(BaseModel):
             elapsed = time.time() - t0
 
             solution = solution_wrapper.getMocoSolution()
-            sol_path = results_dir / self.solution_filename
-            solution.write(str(sol_path))
             self._solution = solution
+            success = bool(solution.success())
+            solver_status = solution.getStatus()
+            sol_path = results_dir / self.solution_filename
+            if not success:
+                error = f"MocoInverse solver failed: {solver_status}"
+                errors.append(error)
+                logger.error("%s", error)
+                sol_path = sol_path.with_name(f"{sol_path.stem}_failed.sto")
+                # Native failed solutions are sealed against trajectory access.
+                solution.unseal()
+            solution.write(str(sol_path))
+            write_moco_settings_snapshot(self, sol_path)
 
-            if self.generate_report:
+            if success and self.generate_report:
                 try:
                     model = model_proc.process()
                     report = osim.report.Report(
@@ -150,22 +185,35 @@ class MocoInverseSettings(BaseModel):
                     warnings.append(f"Report generation failed: {e}")
 
             return MocoInverseResult(
-                success=True,
+                success=success,
                 objective=solution.getObjective(),
                 num_iterations=solution.getNumIterations(),
                 solver_duration_s=elapsed,
+                solver_status=solver_status,
                 solution_file=sol_path,
                 results_directory=results_dir,
                 start_time=start,
                 end_time=datetime.now(),
                 warnings=warnings,
+                errors=errors,
             )
 
         except Exception as e:
             errors.append(str(e))
             logger.error("MocoInverse failed: %s", e)
+            failed_path = Path(self.solution_filename)
+            failed_path = (results_dir / failed_path).with_name(
+                f"{failed_path.stem}_failed.sto"
+            )
+            try:
+                write_moco_settings_snapshot(self, failed_path)
+            except Exception as snapshot_error:
+                errors.append(f"Settings snapshot failed: {snapshot_error}")
             return MocoInverseResult(
                 success=False,
+                solver_status=solver_status,
+                solver_duration_s=elapsed,
+                warnings=warnings,
                 results_directory=results_dir,
                 start_time=start,
                 end_time=datetime.now(),
@@ -209,8 +257,10 @@ def solveMocoInverse(
         solution_filename=sol_filename,
         initial_time=initial_time,
         final_time=final_time if final_time > 0 else None,
-        active_fiber_force_scale_width=active_fiber_force_scale,
-        muscle_path_set_file=Path(muscle_path_set_file) if muscle_path_set_file else None,
+        model_processing=MocoModelProcessingSettings(
+            active_fiber_force_scale_width=active_fiber_force_scale,
+            muscle_path_set_file=Path(muscle_path_set_file) if muscle_path_set_file else None,
+        ),
         mesh_interval=mesh_interval,
         generate_report=generate_report,
         bilateral=bilateral,

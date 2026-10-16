@@ -143,6 +143,44 @@ def sto_to_df(filepath: Path) -> tuple[pl.DataFrame, STOMetadata]:
     return df, metadata
 
 
+def forceplates_to_mot_dataframe(
+    fp_df: pl.DataFrame,
+) -> tuple[pl.DataFrame, list[str]]:
+    """Reshape frame/time/fp_name/variable/axis/value samples into MOT columns.
+
+    Frames and plates are sorted. Force, moment and cop x/y/z channels retain
+    their input axes/units; missing samples or whole channels remain null, never
+    inferred zeros. Extra input columns (such as study body assignment) are
+    ignored.
+    """
+    plates = sorted(fp_df["fp_name"].unique().to_list())
+    frames = fp_df.select("frame", "time").unique().sort(["frame", "time"])
+    columns = [
+        f"{plate}_{variable}_{axis}"
+        for plate in plates
+        for variable in ("force", "moment", "cop")
+        for axis in ("x", "y", "z")
+    ]
+    samples = fp_df.filter(
+        pl.col("variable").is_in(["force", "moment", "cop"])
+        & pl.col("axis").is_in(["x", "y", "z"])
+    ).select(
+        "frame", "time", pl.col("value").cast(pl.Float64),
+        pl.concat_str("fp_name", "variable", "axis", separator="_").alias("channel"),
+    )
+    if samples.is_empty():
+        wide = frames
+    else:
+        pivoted = samples.pivot(on="channel", index=["frame", "time"], values="value")
+        wide = frames.join(
+            pivoted, on=["frame", "time"], how="left", maintain_order="left",
+        )
+    absent = [column for column in columns if column not in wide.columns]
+    if absent:
+        wide = wide.with_columns(pl.lit(None, dtype=pl.Float64).alias(column) for column in absent)
+    return wide.select("time", *columns), plates
+
+
 def df_to_sto(
     filepath: Path,
     df: pl.DataFrame,

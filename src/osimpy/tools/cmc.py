@@ -13,9 +13,8 @@ from pathlib import Path
 from typing import Literal
 import polars as pl
 
-import opensim as osim
 from pydantic import Field, FilePath
-from ..io import STOMetadata
+from ..io.sto import STOMetadata
 from .tool import ToolResult, ToolSettings
 
 logger = logging.getLogger(__name__)
@@ -165,6 +164,7 @@ class CMCSettings(ToolSettings[CMCResult]):
 
     def create_tool(self) -> osim.CMCTool:
         """Build a fully configured ``osim.CMCTool``."""
+        import opensim as osim
 
         if self.setup_path is not None:
             tool = osim.CMCTool(self.setup_path.resolve())

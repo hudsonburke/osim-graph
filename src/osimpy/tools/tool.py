@@ -13,7 +13,7 @@ from pydantic import (
 from pydantic_settings import CliApp
 import polars as pl
 import logging
-from ..io import STOMetadata
+from ..io.sto import STOMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +62,7 @@ class ToolResult(BaseModel):
     def _load_sto(self, path: FilePath | None) -> tuple[pl.DataFrame, STOMetadata]:
         if path is None:
             raise FileNotFoundError("Output file not available (tool may have failed)")
-        from ..io import sto_to_df
+        from ..io.sto import sto_to_df
 
         df, meta = sto_to_df(str(path))
         return df, meta
@@ -163,7 +163,7 @@ class ToolSettings(BaseModel, Generic[ResultT]):
         warnings: list[str],
         errors: list[str],
     ) -> ResultT:
-        """Build the configured result model for this tool."""
+        """Build results, exposing analysis output paths only on success."""
         setup_path = Path(setup_file)
         return cast(
             ResultT,
@@ -175,7 +175,7 @@ class ToolSettings(BaseModel, Generic[ResultT]):
                 warnings=warnings,
                 errors=errors,
                 setup_file=setup_path if setup_path.exists() else None,
-                **self.resolve_output_files(),
+                **(self.resolve_output_files() if success else {}),
             ),
         )
 
@@ -183,7 +183,10 @@ class ToolSettings(BaseModel, Generic[ResultT]):
         """Execute analysis and return results.
 
         The tool is run from the ``results_directory`` so that relative paths
-        in the setup XML resolve correctly.
+        in the setup XML resolve correctly. A false native return or exception
+        produces ``success=False`` with an error and no analysis output paths,
+        even if older outputs remain on disk. Exceptions are logged and recorded
+        in the result; the caller's working directory is always restored.
 
         Returns
         -------
@@ -205,14 +208,19 @@ class ToolSettings(BaseModel, Generic[ResultT]):
             output_setup_file = str(
                 results_dir / f"{self.name}_{self.tool_name.lower()}_setup.xml"
             )
+        else:
+            output_setup_file = str(results_dir / output_setup_file)
         try:
             # Create and configure tool, save setup XML
             os.chdir(str(results_dir))
 
             tool = self.create_tool()  # Returns OpenSim tool instance
             tool.printToXML(output_setup_file)  # Save the setup XML for reproducibility
-            tool.run()
-            success = True
+            success = bool(tool.run())
+            if not success:
+                message = f"{self.tool_name} tool with name {self.name} returned False (execution failed)"
+                errors.append(message)
+                logger.error(message)
         except Exception as e:
             errors.append(str(e))
             logger.error(

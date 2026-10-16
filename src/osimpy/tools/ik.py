@@ -1,10 +1,13 @@
-import opensim as osim
-from pydantic import Field, FilePath
-from .tool import ToolSettings, ToolResult
+from __future__ import annotations
+
 import logging
-import polars as pl
 from pathlib import Path
-from ..io import STOMetadata
+
+import polars as pl
+from pydantic import Field, FilePath, model_validator
+
+from ..io.sto import STOMetadata
+from .tool import ToolResult, ToolSettings
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,9 @@ class IKSettings(ToolSettings[IKResult]):
     task_set_path: FilePath | None = Field(
         None, description="IK task set for tracking (overrides template)"
     )
+    marker_weights: dict[str, float] | None = Field(
+        None, description="Marker tracking weights (overrides template task set)"
+    )
     constraint_weight: float | None = Field(
         None,
         description="Weight for kinematic constraints (None = use template default)",
@@ -56,6 +62,14 @@ class IKSettings(ToolSettings[IKResult]):
         None,
         description="Report marker locations in output (None = use template default)",
     )
+
+    @model_validator(mode="after")
+    def exclusive_task_specification(self) -> "IKSettings":
+        if self.marker_weights is not None and self.task_set_path is not None:
+            raise ValueError(
+                "marker_weights and task_set_path cannot be specified together"
+            )
+        return self
 
     def resolve_output_files(self) -> dict[str, Path | None]:
         return {"motion_file": self._resolve_output(self.output_motion_file)}
@@ -72,6 +86,8 @@ class IKSettings(ToolSettings[IKResult]):
         InverseKinematicsTool
             Configured InverseKinematicsTool instance
         """
+        import opensim as osim
+
         # --- Load from template or create blank ---
         if self.setup_path is not None:
             tool = osim.InverseKinematicsTool(str(self.setup_path.resolve()))
@@ -107,6 +123,15 @@ class IKSettings(ToolSettings[IKResult]):
         # Override task set only if explicitly provided
         if self.task_set_path is not None:
             tool.set_IKTaskSet(osim.IKTaskSet(str(self.task_set_path)))
+        elif self.marker_weights is not None:
+            tasks = osim.IKTaskSet()
+            for name, weight in self.marker_weights.items():
+                task = osim.IKMarkerTask()
+                task.setName(name)
+                task.setWeight(weight)
+                task.setApply(True)
+                tasks.cloneAndAppend(task)
+            tool.set_IKTaskSet(tasks)
 
         # Override constraint weight only if explicitly provided
         if self.constraint_weight is not None:

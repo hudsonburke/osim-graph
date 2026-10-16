@@ -1,15 +1,39 @@
-import opensim as osim
 import os
 from pathlib import Path
 import logging
+from xml.etree import ElementTree
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+def rebase_model_geometry(source_model: Path, output_model: Path) -> None:
+    """Retain existing source mesh assets when a model changes directory."""
+    tree = ElementTree.parse(output_model)
+    changed = False
+    for element in tree.findall(".//mesh_file"):
+        if not element.text:
+            continue
+        mesh = Path(element.text)
+        if mesh.is_absolute():
+            continue
+        # Match native lookup: model directory, then its Geometry directory.
+        for base in (source_model.parent, source_model.parent / "Geometry"):
+            path = base / mesh
+            if path.is_file():
+                element.text = str(path.resolve())
+                changed = True
+                break
+        # Unresolved source references remain available for native diagnostics.
+    if changed:
+        tree.write(output_model, encoding="utf-8", xml_declaration=True)
+
+
 def get_unit_conversion(from_units: str, to_units: str) -> float:
     if from_units == to_units:
         return 1.0
+    import opensim as osim
+
     from_u = osim.Units(from_units)
     to_u = osim.Units(to_units)
     return from_u.convertTo(to_u)
@@ -28,6 +52,7 @@ def createActuatorsFile(modelpath=None):
     Parameters:
         modelpath (str): path to an OSIM file
     """
+    import opensim as osim
 
     # If no model is input, get a path to one
     print("Loading the model...")
@@ -134,6 +159,8 @@ def createCMCTaskSet(model_path):
     """
     Create a CMC TaskSet from an OpenSim model file.
     """
+    import opensim as osim
+
     # Load the model
     model = osim.Model(model_path)
 

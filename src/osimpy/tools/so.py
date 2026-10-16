@@ -12,9 +12,8 @@ from pathlib import Path
 
 import polars as pl
 
-import opensim as osim
 from pydantic import Field, FilePath
-from ..io import STOMetadata
+from ..io.sto import STOMetadata
 from .tool import ToolResult, ToolSettings
 
 logger = logging.getLogger(__name__)
@@ -145,6 +144,7 @@ class SOSettings(ToolSettings[SOResult]):
 
     def create_tool(self) -> osim.AnalyzeTool:
         """Build a configured ``osim.AnalyzeTool`` with a StaticOptimization analysis."""
+        import opensim as osim
 
         if self.setup_path is not None:
             tool = osim.AnalyzeTool(str(self.setup_path.resolve()))

@@ -8,6 +8,7 @@ import types
 from pathlib import Path
 
 from pydantic import BaseModel, Field, FilePath
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +17,7 @@ TOOL_MODULE_PATH = SRC_ROOT / "osimpy" / "tools" / "tool.py"
 CLI_MODULE_PATH = SRC_ROOT / "osimpy" / "cli.py"
 
 
-def load_tool_module():
+def load_tool_module(monkeypatch):
     pydantic_settings_pkg = types.ModuleType("pydantic_settings")
 
     class CliApp:
@@ -38,35 +39,31 @@ def load_tool_module():
             return instance
 
     setattr(pydantic_settings_pkg, "CliApp", CliApp)
-    sys.modules["pydantic_settings"] = pydantic_settings_pkg
+    monkeypatch.setitem(sys.modules, "pydantic_settings", pydantic_settings_pkg)
 
     osimpy_pkg = types.ModuleType("osimpy")
     osimpy_pkg.__path__ = [str(SRC_ROOT / "osimpy")]
-    sys.modules["osimpy"] = osimpy_pkg
+    monkeypatch.setitem(sys.modules, "osimpy", osimpy_pkg)
 
     tools_pkg = types.ModuleType("osimpy.tools")
     tools_pkg.__path__ = [str(SRC_ROOT / "osimpy" / "tools")]
-    sys.modules["osimpy.tools"] = tools_pkg
+    monkeypatch.setitem(sys.modules, "osimpy.tools", tools_pkg)
 
     io_pkg = types.ModuleType("osimpy.io")
     io_pkg.__path__ = [str(SRC_ROOT / "osimpy" / "io")]
 
-    class STOMetadata(BaseModel):
-        pass
-
-    setattr(io_pkg, "STOMetadata", STOMetadata)
-    sys.modules["osimpy.io"] = io_pkg
+    monkeypatch.setitem(sys.modules, "osimpy.io", io_pkg)
 
     spec = importlib.util.spec_from_file_location("osimpy.tools.tool", TOOL_MODULE_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules["osimpy.tools.tool"] = module
+    monkeypatch.setitem(sys.modules, "osimpy.tools.tool", module)
     spec.loader.exec_module(module)
     return module
 
 
-def test_make_cli_smoke():
-    module = load_tool_module()
+def test_make_cli_smoke(monkeypatch):
+    module = load_tool_module(monkeypatch)
     ToolResult = module.ToolResult
     ToolSettings = module.ToolSettings
 
@@ -80,8 +77,9 @@ def test_make_cli_smoke():
         def printToXML(self, path: str) -> None:
             Path(path).write_text("<dummy />", encoding="utf-8")
 
-        def run(self) -> None:
+        def run(self) -> bool:
             Path(self.marker_name).write_text("done", encoding="utf-8")
+            return True
 
     class DummySettings(ToolSettings[DummyResult]):
         marker_output: str = Field(description="Marker output file name")
@@ -125,7 +123,7 @@ def test_make_cli_smoke():
         assert Path(parsed["marker_file"]).exists()
 
 
-def test_top_level_cli_registers_moco_subcommands():
+def test_top_level_cli_registers_moco_subcommands(monkeypatch):
     pydantic_settings_pkg = types.ModuleType("pydantic_settings")
 
     class CliApp:
@@ -139,19 +137,19 @@ def test_top_level_cli_registers_moco_subcommands():
 
     setattr(pydantic_settings_pkg, "CliApp", CliApp)
     setattr(pydantic_settings_pkg, "CliSubCommand", CliSubCommand)
-    sys.modules["pydantic_settings"] = pydantic_settings_pkg
+    monkeypatch.setitem(sys.modules, "pydantic_settings", pydantic_settings_pkg)
 
     osimpy_pkg = types.ModuleType("osimpy")
     osimpy_pkg.__path__ = [str(SRC_ROOT / "osimpy")]
-    sys.modules["osimpy"] = osimpy_pkg
+    monkeypatch.setitem(sys.modules, "osimpy", osimpy_pkg)
 
     tools_pkg = types.ModuleType("osimpy.tools")
     tools_pkg.__path__ = [str(SRC_ROOT / "osimpy" / "tools")]
-    sys.modules["osimpy.tools"] = tools_pkg
+    monkeypatch.setitem(sys.modules, "osimpy.tools", tools_pkg)
 
     moco_pkg = types.ModuleType("osimpy.moco")
     moco_pkg.__path__ = [str(SRC_ROOT / "osimpy" / "moco")]
-    sys.modules["osimpy.moco"] = moco_pkg
+    monkeypatch.setitem(sys.modules, "osimpy.moco", moco_pkg)
 
     class DummySettings(BaseModel):
         def cli_cmd(self) -> None:
@@ -167,14 +165,75 @@ def test_top_level_cli_registers_moco_subcommands():
     ]:
         module = types.ModuleType(module_name)
         setattr(module, attr_name, DummySettings)
-        sys.modules[module_name] = module
+        monkeypatch.setitem(sys.modules, module_name, module)
 
     spec = importlib.util.spec_from_file_location("osimpy.cli", CLI_MODULE_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules["osimpy.cli"] = module
+    monkeypatch.setitem(sys.modules, "osimpy.cli", module)
     spec.loader.exec_module(module)
 
     model_fields = module.OsimPyCli.model_fields
     assert model_fields["moco_inverse"].alias == "moco-inverse"
     assert model_fields["moco_track"].alias == "moco-track"
+
+
+@pytest.mark.parametrize("failure", ["false", "exception", "create", "setup"])
+def test_tool_failure_hides_stale_output_and_restores_cwd(tmp_path, monkeypatch, caplog, failure):
+    module = load_tool_module(monkeypatch)
+
+    class AnalysisResult(module.ToolResult):
+        motion_file: FilePath | None = None
+
+        def load_motion(self):
+            return self._load_sto(self.motion_file)
+
+    class NativeTool:
+        def printToXML(self, path):
+            if failure == "setup":
+                raise RuntimeError("could not serialize setup")
+            Path(path).write_text("<OpenSimDocument />", encoding="utf-8")
+
+        def run(self):
+            if failure == "exception":
+                raise RuntimeError("native analysis failed")
+            return False
+
+    class AnalysisSettings(module.ToolSettings[AnalysisResult]):
+        def create_tool(self):
+            if failure == "create":
+                raise RuntimeError("could not create native tool")
+            return NativeTool()
+
+        def resolve_output_files(self):
+            return {"motion_file": self._resolve_output("motion.sto")}
+
+    model = tmp_path / "model.osim"
+    model.write_text("model", encoding="utf-8")
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    stale = results_dir / "motion.sto"
+    stale.write_text("previous successful analysis", encoding="utf-8")
+    settings = AnalysisSettings(
+        name="failure", model_path=model, results_directory=results_dir,
+        output_setup_file="setup.xml",
+    )
+    previous_cwd = Path.cwd()
+
+    result = settings.run()
+
+    assert Path.cwd() == previous_cwd
+    assert result.success is False
+    assert result.motion_file is None
+    assert result.errors
+    assert result.errors[0] in caplog.text
+    assert stale.read_text(encoding="utf-8") == "previous successful analysis"
+    assert result.end_time >= result.start_time
+    if failure in {"false", "exception"}:
+        assert result.setup_file == results_dir / "setup.xml"
+    else:
+        assert result.setup_file is None
+    if failure == "false":
+        assert "returned False" in result.errors[0]
+    with pytest.raises(FileNotFoundError, match="Output file not available"):
+        result.load_motion()
