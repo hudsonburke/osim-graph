@@ -1,11 +1,12 @@
 """OpenSim file reading functionality."""
 
-import polars as pl
-import polars.selectors as cs
-from pathlib import Path
-from typing import Literal, Any
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import polars as pl
+import polars.selectors as cs
 
 logger = logging.getLogger(__name__)
 
@@ -15,7 +16,7 @@ class STOMetadata:
     """
     https://opensimconfluence.atlassian.net/wiki/spaces/OpenSim/pages/53089996/Storage+.sto+Files
 
-    Currently encapsulates MOTMetadaata as well since the formats are very similar
+    Currently encapsulates MOTMetadata as well since the formats are very similar
     """
 
     name: str = ""
