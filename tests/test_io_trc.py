@@ -150,6 +150,17 @@ def test_trc_writer_rejects_sample_count_and_label_mismatch_before_writing(tmp_p
         trc.df_to_trc(output, marker_frame(2).rename({"R hip_x": "other_x"}), metadata_for(trc, 2))
     assert not output.exists()
 
+def test_trc_writer_applies_rotation_to_each_marker_triplet(tmp_path, trc):
+    df = marker_frame(1)
+    output = tmp_path / "rotated.trc"
+    rotation = ((0, -1, 0), (1, 0, 0), (0, 0, 1))
+
+    trc.df_to_trc(output, df, metadata_for(trc, 1), rotation=rotation)
+    rotated, _ = trc.trc_to_df(output)
+
+    assert rotated.select("R hip_x", "R hip_y", "R hip_z").row(0) == (-1.0, 0.0, 2.0)
+    assert rotated.select("L:ankle_x", "L:ankle_y", "L:ankle_z").row(0) == (-4.0, 3.0, 5.0)
+
 
 def test_trc_reader_rejects_incorrect_header_sample_count(tmp_path, trc):
     path = tmp_path / "truncated.trc"

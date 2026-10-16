@@ -233,13 +233,15 @@ def df_to_trc(
     df: pl.DataFrame,
     metadata: TRCMetadata | None = None,
     precision: int = 5,
+    rotation: np.ndarray | None = None,
 ) -> None:
     """Write a TRC with explicit physical units and ordered marker labels.
 
     ``df`` must contain ``Frame#``, ``Time`` and marker x/y/z triplets named
     ``<marker>_<axis>``. Metadata must match the sample/marker counts. Polars
     columns do not carry physical units, so omitted metadata raises an
-    actionable error rather than assuming millimetres or metres.
+    actionable error rather than assuming millimetres or metres. An optional
+    3x3 rotation is applied to each marker coordinate triplet before writing.
     """
     if metadata is None:
         raise ValueError(
@@ -248,7 +250,8 @@ def df_to_trc(
             "CameraRate, NumFrames, NumMarkers and ordered MarkerNames."
         )
     metadata = TRCMetadata.model_validate(metadata.model_dump())
-    expected_columns = ["Frame#", "Time", *_marker_columns(metadata)]
+    marker_columns = _marker_columns(metadata)
+    expected_columns = ["Frame#", "Time", *marker_columns]
     if df.columns != expected_columns:
         raise ValueError(f"TRC columns must match metadata in order: {expected_columns}; got {df.columns}")
     if df.height != metadata.NumFrames:
@@ -261,6 +264,19 @@ def df_to_trc(
         raise ValueError("Frame# and Time must not contain gaps")
     if precision < 0:
         raise ValueError("precision must be nonnegative")
+    if rotation is not None and marker_columns:
+        rotation = np.asarray(rotation, dtype=float)
+        if rotation.shape != (3, 3):
+            raise ValueError("rotation must be a 3x3 matrix")
+        coordinates = df.select(marker_columns).to_numpy()
+        n_markers = metadata.NumMarkers
+        rotated = coordinates.reshape(df.height * n_markers, 3) @ rotation.T
+        rotated = rotated.reshape(df.height, len(marker_columns))
+        rotated_df = pl.DataFrame(rotated, schema=marker_columns, orient="row")
+        df = df.with_columns(rotated_df).with_columns(
+            pl.when(pl.col(column).is_nan()).then(None).otherwise(pl.col(column)).alias(column)
+            for column in marker_columns
+        )
     with Path(filepath).open("w", encoding="utf-8", newline="") as f:
         f.write(metadata.header)
         f.write("\n\n")  # Finish line 5, then write the blank separator.
